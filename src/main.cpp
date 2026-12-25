@@ -5,9 +5,12 @@
 #include <bq27441_fuel_gauge.h>
 #include <bmi270_sensor.h>
 #include <Wire.h>
+#include <FreeRTOS.h>
+#include <task.h>
 
 BLEUart bleuart;
 BLEDis bledis;
+BLEBas blebas;
 
 bno055_sensor bno;
 bq27441_fuel_gauge fuel_gauge;
@@ -20,25 +23,46 @@ bmi270_sensor bmi(
 
 const String device_version = "v1.0";
 const String device_name = "MotionWatch";
-const String device_number = "3";
+#ifndef DEVICE_NUMBER
+#define DEVICE_NUMBER "1"
+#endif
+const String device_number = DEVICE_NUMBER;
 
 static volatile bool k_enable_bno055 = false;
-static volatile bool k_enable_bmi270 = true;
-static volatile bool k_print_bq27441 = false;
-static volatile uint8_t k_batch_size = 16;
+// Sensor selection must come from the controller. Do not silently fall back
+// to BMI270 if the BLE mask has not arrived.
+static volatile bool k_enable_bmi270 = false;
+static const uint8_t k_batch_size = 1;
 static volatile bool k_reset_binary_batch = false;
 static const uint8_t k_sensor_mask_bno055 = 1 << 0;
 static const uint8_t k_sensor_mask_bmi270 = 1 << 1;
-static const uint8_t k_sensor_mask_bq27441 = 1 << 2;
 static const uint8_t k_binary_packet_magic_a = 0xA5;
 static const uint8_t k_binary_packet_magic_b = 0x5A;
 static const uint8_t k_control_packet_magic_a = 0xA6;
 static const uint8_t k_control_packet_magic_b = 0x6A;
-static const uint32_t k_sample_interval_ms = 0;
+static const uint32_t k_sample_interval_ms = 20;
+static const uint32_t k_bno_init_timeout_ms = 3500;
 
-static bool bno055_initialized = false;
+static volatile bool bno055_initialized = false;
 static bool bmi270_initialized = false;
 static bool bq27441_initialized = false;
+static volatile bool bno055_init_complete = false;
+static bool bno055_init_pending = false;
+static bool bno055_init_timed_out = false;
+static bool bno055_init_requested = false;
+static bool fuel_gauge_init_attempted = false;
+static bool sensor_selection_received = false;
+static uint32_t bno055_init_started_at = 0;
+static TaskHandle_t bno055_init_task_handle = nullptr;
+static const uint32_t k_fuel_gauge_timeout_ms = 3500;
+static bool fuel_gauge_operation_pending = false;
+static bool fuel_gauge_operation_is_init = false;
+static volatile bool fuel_gauge_operation_complete = false;
+static volatile bool fuel_gauge_operation_success = false;
+static volatile uint8_t fuel_gauge_operation_soc = 0;
+static uint32_t fuel_gauge_operation_started_at = 0;
+static uint32_t last_battery_update = 0;
+static TaskHandle_t fuel_gauge_task_handle = nullptr;
 
 static const uint8_t k_sensor_service_uuid_128[] = {
   0xA1, 0xDB, 0xD3, 0x6A, 0x00, 0xA6, 0xF7, 0x8C,
@@ -61,6 +85,10 @@ static uint32_t last_rssi_update = 0;
 
 uint32_t dropped_ble_tx = 0;
 uint32_t dropped_ble_rx = 0;
+static uint32_t ble_frames_attempted = 0;
+static uint32_t ble_frames_sent = 0;
+static uint32_t ble_frames_rejected = 0;
+static uint32_t ble_frames_without_link = 0;
 
 #define ble_rx_buf_size (1024*16)
 uint8_t ble_rx_buf[ble_rx_buf_size];
@@ -83,45 +111,6 @@ void append_u32(uint8_t* packet, uint16_t& offset, uint32_t value)
   append_u16(packet, offset, static_cast<uint16_t>(value >> 16));
 }
 
-void process_ble_rx_control()
-{
-  while (ble_rx_buf_idx >= 4)
-  {
-    uint32_t packet_end = 0;
-    for (; packet_end < ble_rx_buf_idx; ++packet_end)
-    {
-      if (ble_rx_buf[packet_end] == k_control_packet_magic_a &&
-          packet_end + 1 < ble_rx_buf_idx &&
-          ble_rx_buf[packet_end + 1] == k_control_packet_magic_b)
-      {
-        break;
-      }
-    }
-
-    if (packet_end + 4 > ble_rx_buf_idx)
-    {
-      ble_rx_buf_idx = 0;
-      return;
-    }
-
-    const uint8_t sensor_mask = ble_rx_buf[packet_end + 2];
-    const uint8_t batch_size = ble_rx_buf[packet_end + 3];
-
-    k_enable_bno055 = (sensor_mask & k_sensor_mask_bno055) != 0;
-    k_enable_bmi270 = (sensor_mask & k_sensor_mask_bmi270) != 0;
-    k_print_bq27441 = (sensor_mask & k_sensor_mask_bq27441) != 0;
-    k_batch_size = batch_size >= 1 && batch_size <= 16
-                     ? batch_size
-                     : 16;
-    k_reset_binary_batch = true;
-
-    if (packet_end + 4 <= ble_rx_buf_idx)
-    {
-      ble_rx_buf_idx = 0;
-    }
-  }
-}
-
 bool i2c_device_present(uint8_t address)
 {
   Wire.beginTransmission(address);
@@ -134,6 +123,22 @@ void connect_callback(uint16_t conn_handle)
   if (connection)
   {
     connection->monitorRssi(1);
+
+    // Ask the central for the settings used by the Bluefruit throughput example.
+    // The central may keep more conservative settings; the loop reports what was
+    // actually negotiated.
+    const bool phy_requested = connection->requestPHY();
+    const bool data_length_requested = connection->requestDataLengthUpdate();
+    const bool mtu_requested = connection->requestMtuExchange(247);
+    const bool interval_requested = connection->requestConnectionParameter(6, 0);
+    Serial.print("BLE link setup requests: PHY=");
+    Serial.print(phy_requested ? "ok" : "failed");
+    Serial.print(" DLE=");
+    Serial.print(data_length_requested ? "ok" : "failed");
+    Serial.print(" MTU=");
+    Serial.print(mtu_requested ? "ok" : "failed");
+    Serial.print(" interval_7.5ms=");
+    Serial.println(interval_requested ? "ok" : "failed");
   }
 }
 
@@ -142,6 +147,10 @@ void disconnect_callback(uint16_t conn_handle, uint8_t reason)
   (void) conn_handle;
   (void) reason;
 
+  // Never keep sampling the previous selection while waiting for the next
+  // controller to reconnect and send its mask.
+  k_enable_bno055 = false;
+  k_enable_bmi270 = false;
   current_rssi = -127;
   sensor_rssi_characteristic.write(&current_rssi, sizeof(current_rssi));
 }
@@ -153,25 +162,314 @@ void rssi_changed_callback(uint16_t conn_hdl, int8_t rssi)
   current_rssi = rssi;
 }
 
-void ble_rx_cb(uint16_t)
+void bno055_init_task(void*)
 {
-  uint16_t len = bleuart.read(ble_rx_buf + ble_rx_buf_idx, sizeof(ble_rx_buf) - ble_rx_buf_idx);
-  if (len > 0)
+  bno055_initialized = bno.begin();
+  bno055_init_complete = true;
+  // Keep the handle valid until the main loop consumes the result or times out.
+  vTaskSuspend(nullptr);
+}
+
+void fuel_gauge_task(void*)
+{
+  bool success = !fuel_gauge_operation_is_init || fuel_gauge.begin();
+  battery_status status{};
+  if (success)
   {
-    ble_rx_buf_idx += len;
-    process_ble_rx_control();
-    if (ble_rx_buf_idx >= sizeof(ble_rx_buf))
+    success = fuel_gauge.read_status(status);
+  }
+  fuel_gauge_operation_success = success;
+  if (success)
+  {
+    fuel_gauge_operation_soc = static_cast<uint8_t>(
+        status.state_of_charge > 100 ? 100 : status.state_of_charge);
+  }
+  fuel_gauge_operation_complete = true;
+  // The main loop consumes the result, updates BLE BAS, then deletes this task.
+  vTaskSuspend(nullptr);
+}
+
+void start_bno055_initialization();
+
+void start_fuel_gauge_operation(bool initialize, uint32_t time)
+{
+  fuel_gauge_operation_is_init = initialize;
+  fuel_gauge_operation_complete = false;
+  fuel_gauge_operation_success = false;
+  fuel_gauge_operation_started_at = time;
+  fuel_gauge_operation_pending = true;
+  if (xTaskCreate(
+          fuel_gauge_task,
+          "fuel_gauge",
+          768,
+          nullptr,
+          tskIDLE_PRIORITY + 1,
+          &fuel_gauge_task_handle) != pdPASS)
+  {
+    fuel_gauge_operation_pending = false;
+    fuel_gauge_task_handle = nullptr;
+    Serial.println("Could not start BQ27441 task");
+    bleuart.write("Could not start BQ27441 task\r\n");
+  }
+}
+
+void service_sensor_initialization(uint32_t time)
+{
+  if (bno055_init_pending)
+  {
+    if (bno055_init_complete)
     {
-      // Buffer overflow, drop data
-      dropped_ble_rx += ble_rx_buf_idx;
-      ble_rx_buf_idx = 0;
+      bno055_init_pending = false;
+      if (bno055_init_task_handle)
+      {
+        vTaskDelete(bno055_init_task_handle);
+        bno055_init_task_handle = nullptr;
+      }
+      Serial.print("BNO055 initialization result: ");
+      Serial.println(bno055_initialized ? "ok" : "failed");
+      if (!bno055_initialized)
+      {
+        bleuart.write("Failed to initialize BNO055\r\n");
+      }
+      else
+      {
+        bleuart.write("BNO055 initialized\r\n");
+      }
     }
+    else if (time - bno055_init_started_at >= k_bno_init_timeout_ms)
+    {
+      // Some I2C failures in the nRF52 Wire driver can wait indefinitely.
+      // Stop the BNO task and let the independent SPI/BLE data path continue.
+      bno055_init_pending = false;
+      bno055_init_timed_out = true;
+      bno055_initialized = false;
+      if (bno055_init_task_handle)
+      {
+        vTaskDelete(bno055_init_task_handle);
+        bno055_init_task_handle = nullptr;
+      }
+      Serial.println("BNO055 initialization timed out; disabling BNO055");
+      bleuart.write("BNO055 initialization timed out\r\n");
+    }
+  }
+
+  if (bno055_init_requested && k_enable_bno055 && !bno055_initialized &&
+      !bno055_init_pending && !fuel_gauge_operation_pending)
+  {
+    bno055_init_requested = false;
+    start_bno055_initialization();
+  }
+
+  if (fuel_gauge_operation_pending)
+  {
+    if (fuel_gauge_operation_complete)
+    {
+      fuel_gauge_operation_pending = false;
+      if (fuel_gauge_task_handle)
+      {
+        vTaskDelete(fuel_gauge_task_handle);
+        fuel_gauge_task_handle = nullptr;
+      }
+
+      if (fuel_gauge_operation_is_init)
+      {
+        bq27441_initialized = fuel_gauge_operation_success;
+        Serial.print("BQ27441 initialization result: ");
+        Serial.println(bq27441_initialized ? "ok" : "failed");
+        if (bq27441_initialized)
+        {
+          Serial.println("BQ27441 configured for 250 mAh");
+          bleuart.write("BQ27441 configured for 250 mAh\r\n");
+        }
+        else
+        {
+          bleuart.write("Failed to initialize BQ27441\r\n");
+        }
+      }
+
+      if (fuel_gauge_operation_success)
+      {
+        blebas.write(fuel_gauge_operation_soc);
+      }
+      last_battery_update = time;
+    }
+    else if (time - fuel_gauge_operation_started_at >= k_fuel_gauge_timeout_ms)
+    {
+      fuel_gauge_operation_pending = false;
+      if (fuel_gauge_task_handle)
+      {
+        vTaskDelete(fuel_gauge_task_handle);
+        fuel_gauge_task_handle = nullptr;
+      }
+      if (fuel_gauge_operation_is_init)
+      {
+        bq27441_initialized = false;
+        Serial.println("BQ27441 initialization timed out");
+        bleuart.write("BQ27441 initialization timed out\r\n");
+      }
+      else
+      {
+        Serial.println("BQ27441 read timed out");
+      }
+      last_battery_update = time;
+    }
+  }
+
+  if (sensor_selection_received && !bno055_init_pending &&
+      !fuel_gauge_init_attempted && !fuel_gauge_operation_pending)
+  {
+    fuel_gauge_init_attempted = true;
+    if (bno055_init_timed_out)
+    {
+      Serial.println("Skipping BQ27441 because the shared I2C bus timed out");
+    }
+    else
+    {
+      Serial.println("BQ27441 initialization started");
+      start_fuel_gauge_operation(true, time);
+    }
+  }
+
+  if (bq27441_initialized && !fuel_gauge_operation_pending &&
+      time - last_battery_update >= 2000)
+  {
+    start_fuel_gauge_operation(false, time);
+  }
+}
+
+void start_bno055_initialization()
+{
+  if (!k_enable_bno055 || bno055_initialized || bno055_init_pending ||
+      fuel_gauge_operation_pending)
+  {
+    return;
+  }
+
+  bno055_init_complete = false;
+  bno055_init_timed_out = false;
+  bno055_init_started_at = millis();
+  if (xTaskCreate(
+          bno055_init_task,
+          "bno055_init",
+          512,
+          nullptr,
+          tskIDLE_PRIORITY + 1,
+          &bno055_init_task_handle) == pdPASS)
+  {
+    bno055_init_pending = true;
+    Serial.println("BNO055 initialization started");
+  }
+  else
+  {
+    bno055_init_complete = true;
+    Serial.println("Could not start BNO055 initialization task");
+    bleuart.write("Could not start BNO055 initialization\r\n");
+  }
+}
+
+void process_ble_sensor_selection()
+{
+  while (bleuart.available())
+  {
+    const int received = bleuart.read();
+    Serial.print("Received sensor mask byte: 0x");
+    Serial.println(static_cast<uint8_t>(received), HEX);
+
+    if (received == 'S' || received == 's')
+    {
+      // Stop producing samples but keep the BLE link alive. A later sensor
+      // mask command ('1'..'3') starts measurement again.
+      k_enable_bno055 = false;
+      k_enable_bmi270 = false;
+      sensor_selection_received = false;
+      bno055_init_requested = false;
+      bno055_initialized = false;
+      bmi270_initialized = false;
+      bno055_init_complete = false;
+
+      if (bno055_init_pending)
+      {
+        bno055_init_pending = false;
+        if (bno055_init_task_handle)
+        {
+          vTaskDelete(bno055_init_task_handle);
+          bno055_init_task_handle = nullptr;
+        }
+      }
+
+      Serial.println("Measurement stopped; waiting for sensor selection");
+      bleuart.write("Measurement stopped; waiting for sensor selection\r\n");
+      continue;
+    }
+
+    if (received < '1' || received > '3')
+    {
+      bleuart.write("Send S to stop, or a sensor mask between 1 and 3\r\n");
+      continue;
+    }
+
+    const uint8_t sensor_mask = static_cast<uint8_t>(received - '0');
+    const bool enable_bno = (sensor_mask & k_sensor_mask_bno055) != 0;
+    const bool enable_bmi = (sensor_mask & k_sensor_mask_bmi270) != 0;
+    sensor_selection_received = true;
+    k_enable_bno055 = enable_bno;
+    k_enable_bmi270 = enable_bmi;
+
+    if (!enable_bno && bno055_init_pending)
+    {
+      bno055_init_requested = false;
+      bno055_init_pending = false;
+      bno055_init_complete = false;
+      if (bno055_init_task_handle)
+      {
+        vTaskDelete(bno055_init_task_handle);
+        bno055_init_task_handle = nullptr;
+      }
+      Serial.println("BNO055 initialization cancelled (sensor disabled)");
+    }
+    else if (!enable_bno)
+    {
+      bno055_init_requested = false;
+    }
+
+    if (enable_bno && !bno055_initialized)
+    {
+      bno055_init_requested = true;
+    }
+
+    if (enable_bmi && !bmi270_initialized)
+    {
+      Serial.println("BMI270 initialization started");
+      const int8_t result = bmi.begin();
+      Serial.print("BMI270 initialization result: ");
+      Serial.println(result);
+      if (result == BMI2_OK)
+      {
+        bmi270_initialized = true;
+      }
+      else
+      {
+        bleuart.print("Failed to initialize BMI270\r\nBMI270 error code: ");
+        bleuart.println(result);
+      }
+    }
+
+    Serial.print("Sensor selection applied: BNO055=");
+    Serial.print(enable_bno ? "on" : "off");
+    Serial.print(" BMI270=");
+    Serial.println(enable_bmi ? "on" : "off");
+
+    bleuart.write(enable_bno ? "BNO055 enabled\r\n" : "BNO055 disabled\r\n");
+    bleuart.write(enable_bmi ? "BMI270 enabled\r\n" : "BMI270 disabled\r\n");
   }
 }
 
 void setup_ble()
 {
-  Bluefruit.configPrphBandwidth(BANDWIDTH_MAX);
+  // Keep the 247-byte ATT MTU, but limit each connection event so that two
+  // active wearables can share radio time. Queue 8 notifications to absorb
+  // short scheduling delays without silently losing frames.
+  Bluefruit.configPrphConn(247, 6, 8, 1);
   Bluefruit.configCentralBandwidth(BANDWIDTH_MAX);
   Bluefruit.configUuid128Count(5);
 
@@ -186,6 +484,8 @@ void setup_ble()
 
   bledis.setManufacturer("VUT Brno");
   bledis.begin();
+
+  blebas.begin();
 
   // ===== Diagnostic service =====
   sensor_service.begin();
@@ -208,14 +508,8 @@ void setup_ble()
   bleuart.begin();
   bleuart.bufferTXD(false);
   bleuart.setTimeout(20);
-  bleuart.setRxCallback(ble_rx_cb);
 
   Bluefruit.Periph.setConnIntervalMS(7.5, 7.5);
-  Bluefruit.configPrphConn(
-      247,
-      320,
-      128,
-      128);
 
   // ===== Advertising =====
   Bluefruit.Advertising.addFlags(
@@ -223,6 +517,7 @@ void setup_ble()
 
   Bluefruit.Advertising.addService(bleuart);
   Bluefruit.Advertising.addService(sensor_service);
+  Bluefruit.Advertising.addService(blebas);
 
   Bluefruit.ScanResponse.addName();
 
@@ -241,72 +536,6 @@ void setup() {
   pinMode(6, OUTPUT);
   digitalWrite(1, HIGH);
   digitalWrite(6, HIGH);
-
-  while (!(Bluefruit.connected() && bleuart.notifyEnabled()))
-	{
-		delay(100);
-	}
-
-  Serial.println("Starting");
-  //bleuart.write("Connected\r\n");
-
-  //if(k_enable_bmi270)
-  {
-    const int8_t bmi270_result = bmi.begin();
-    if(!(bmi270_result == BMI2_OK))
-    {
-      delay(100);
-      bleuart.println("Failed to initialize BMI270");
-      bleuart.print("BMI270 error code: ");
-      bleuart.println(bmi270_result);
-      //bleuart.write("Failed to initialize BMI270\r\n");
-    }
-    else
-    {
-      delay(100);
-      bmi270_initialized = true;
-      bleuart.print("BMI270 initialized");
-      //bleuart.write("BMI270 initialized\r\n");
-    }
-  }
-
-  bleuart.print("I2C 0x28: ");
-  bleuart.print(i2c_device_present(0x28) ? "found" : "missing");
-  bleuart.print(", 0x55: ");
-  bleuart.print(i2c_device_present(0x55) ? "found" : "missing");
-  bleuart.print("\r\n");
-
-  //if (k_enable_bno055)
-  {
-    bno055_initialized = bno.begin();
-    if(!bno055_initialized)
-    {
-      delay(100);
-      Serial.println("Failed to initialize BNO055");
-      bleuart.write("Failed to initialize BNO055\r\n");
-    }
-    else
-    {
-      delay(100);
-      Serial.println("BNO055 initialized");
-      bleuart.write("BNO055 initialized\r\n");
-    }
-  }
-
-  bq27441_initialized = fuel_gauge.begin();
-  battery_status battery_status;
-  if (bq27441_initialized && fuel_gauge.read_status(battery_status))
-  {
-    Serial.print("BQ27441 configured for ");
-    Serial.print(battery_status.full_charge_capacity_mah);
-    Serial.println(" mAh");
-    bleuart.write("BQ27441 configured for 250 mAh\r\n");
-  }
-  else
-  {
-    Serial.println("Failed to initialize BQ27441");
-    bleuart.write("Failed to initialize BQ27441\r\n");
-  }
 }
 
 void loop() {
@@ -324,36 +553,74 @@ void loop() {
     }
   }
 
-  static uint32_t last_sample_time = 0;
-  static uint16_t batch_sequence = 0;
-  static uint8_t batch_count = 0;
-  static int16_t bno_batch_x[16];
-  static int16_t bno_batch_y[16];
-  static int16_t bno_batch_z[16];
-  static int16_t bmi_batch_x[16];
-  static int16_t bmi_batch_y[16];
-  static int16_t bmi_batch_z[16];
-  static uint8_t battery_batch_soc[16];
-  static uint8_t packet[8 + 16 * 13];
+  const uint32_t time = millis();
+  process_ble_sensor_selection();
+  static uint32_t last_ble_stats_time = 0;
+  static uint32_t last_ble_frames_attempted = 0;
+  static uint32_t last_ble_frames_sent = 0;
+  static uint32_t last_ble_frames_rejected = 0;
+  static uint32_t last_ble_frames_without_link = 0;
 
-  if (k_reset_binary_batch)
+  if (time - last_ble_stats_time >= 1000)
   {
-    k_reset_binary_batch = false;
-    batch_count = 0;
+    const uint32_t elapsed_ms = time - last_ble_stats_time;
+    last_ble_stats_time = time;
+
+    BLEConnection* connection = Bluefruit.Connection(0);
+    if (Serial)
+    {
+      Serial.print("BLE TX frames/s: attempted=");
+      Serial.print((ble_frames_attempted - last_ble_frames_attempted) * 1000UL / elapsed_ms);
+      Serial.print(" sent=");
+      Serial.print((ble_frames_sent - last_ble_frames_sent) * 1000UL / elapsed_ms);
+      Serial.print(" rejected=");
+      Serial.print((ble_frames_rejected - last_ble_frames_rejected) * 1000UL / elapsed_ms);
+      Serial.print(" no_link=");
+      Serial.print((ble_frames_without_link - last_ble_frames_without_link) * 1000UL / elapsed_ms);
+      if (connection)
+      {
+        Serial.print(" interval_ms=");
+        Serial.print(connection->getConnectionInterval() * 1.25f, 2);
+        Serial.print(" mtu=");
+        Serial.print(connection->getMtu());
+        Serial.print(" data_len=");
+        Serial.print(connection->getDataLength());
+        Serial.print(" phy=");
+        Serial.print(connection->getPHY());
+      }
+      Serial.println();
+    }
+
+    last_ble_frames_attempted = ble_frames_attempted;
+    last_ble_frames_sent = ble_frames_sent;
+    last_ble_frames_rejected = ble_frames_rejected;
+    last_ble_frames_without_link = ble_frames_without_link;
   }
 
-  const uint32_t now = millis();
-  if (now - last_sample_time >= k_sample_interval_ms)
+  service_sensor_initialization(time);
+  if (fuel_gauge_operation_pending || bno055_init_pending)
   {
-    last_sample_time = now;
+    return;
+  }
+
+  static uint32_t last_sample_time = 0;
+  static int16_t bno_batch_x;
+  static int16_t bno_batch_y;
+  static int16_t bno_batch_z;
+  static int16_t bmi_batch_x;
+  static int16_t bmi_batch_y;
+  static int16_t bmi_batch_z;
+  static uint8_t packet[8 + 12];
+
+  if (time - last_sample_time >= k_sample_interval_ms)
+  {
+    last_sample_time = time;
 
     uint8_t sensor_mask = 0;
     bno055_data bno_data;
     bmi270_data bmi_data;
-    battery_status battery_status;
     bool bno_available = false;
     bool bmi_available = false;
-    bool battery_available = false;
 
     if (k_enable_bno055 && bno055_initialized)
     {
@@ -365,69 +632,68 @@ void loop() {
       sensor_mask |= k_sensor_mask_bmi270;
       bmi_available = bmi.read_data(bmi_data);
     }
-    if (k_print_bq27441 && bq27441_initialized)
+
+    // Do not emit empty frames while no requested sensor is initialized.
+    if (sensor_mask == 0)
     {
-      sensor_mask |= k_sensor_mask_bq27441;
-      battery_available = fuel_gauge.read_status(battery_status);
+      return;
     }
 
-    bno_batch_x[batch_count] = bno_available
+    bno_batch_x = bno_available
                                    ? static_cast<int16_t>(bno_data.orientation_x * 10)
                                    : 0x7FFF;
-    bno_batch_y[batch_count] = bno_available
+    bno_batch_y = bno_available
                                    ? static_cast<int16_t>(bno_data.orientation_y * 10)
                                    : 0x7FFF;
-    bno_batch_z[batch_count] = bno_available
+    bno_batch_z = bno_available
                                    ? static_cast<int16_t>(bno_data.orientation_z * 10)
                                    : 0x7FFF;
-    bmi_batch_x[batch_count] = bmi_available
+    bmi_batch_x = bmi_available
                                    ? static_cast<int16_t>(bmi_data.acceleration_x * 1000)
                                    : 0x7FFF;
-    bmi_batch_y[batch_count] = bmi_available
+    bmi_batch_y = bmi_available
                                    ? static_cast<int16_t>(bmi_data.acceleration_y * 1000)
                                    : 0x7FFF;
-    bmi_batch_z[batch_count] = bmi_available
+    bmi_batch_z = bmi_available
                                    ? static_cast<int16_t>(bmi_data.acceleration_z * 1000)
                                    : 0x7FFF;
-    battery_batch_soc[batch_count] = battery_available
-                                         ? static_cast<uint8_t>(battery_status.state_of_charge)
-                                         : 0xFF;
 
-    ++batch_count;
+    packet[0] = k_binary_packet_magic_a;
+    packet[1] = k_binary_packet_magic_b;
+    packet[2] = sensor_mask;
 
-    if (batch_count == k_batch_size)
+    uint16_t offset = 3;
+    append_u32(packet, offset, time);
+
+    if (sensor_mask & k_sensor_mask_bno055)
     {
-      packet[0] = k_binary_packet_magic_a;
-      packet[1] = k_binary_packet_magic_b;
-      packet[2] = sensor_mask;
-      packet[3] = batch_count;
+      append_i16(packet, offset, bno_batch_x);
+      append_i16(packet, offset, bno_batch_y);
+      append_i16(packet, offset, bno_batch_z);
+    }
+    if (sensor_mask & k_sensor_mask_bmi270)
+    {
+      append_i16(packet, offset, bmi_batch_x);
+      append_i16(packet, offset, bmi_batch_y);
+      append_i16(packet, offset, bmi_batch_z);
+    }
 
-      uint16_t offset = 4;
-      append_u16(packet, offset, batch_sequence++);
-      append_u32(packet, offset, now);
-
-      for (uint8_t i = 0; i < batch_count; ++i)
+    if (Bluefruit.connected() && bleuart.notifyEnabled())
+    {
+      ++ble_frames_attempted;
+      if (bleuart.write(packet, offset) == offset)
       {
-        if (sensor_mask & k_sensor_mask_bno055)
-        {
-          append_i16(packet, offset, bno_batch_x[i]);
-          append_i16(packet, offset, bno_batch_y[i]);
-          append_i16(packet, offset, bno_batch_z[i]);
-        }
-        if (sensor_mask & k_sensor_mask_bmi270)
-        {
-          append_i16(packet, offset, bmi_batch_x[i]);
-          append_i16(packet, offset, bmi_batch_y[i]);
-          append_i16(packet, offset, bmi_batch_z[i]);
-        }
-        if (sensor_mask & k_sensor_mask_bq27441)
-        {
-          packet[offset++] = battery_batch_soc[i];
-        }
+        ++ble_frames_sent;
       }
-
-      bleuart.write(packet, offset);
-      batch_count = 0;
+      else
+      {
+        ++ble_frames_rejected;
+        ++dropped_ble_tx;
+      }
+    }
+    else
+    {
+      ++ble_frames_without_link;
     }
   }
 }

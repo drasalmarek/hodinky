@@ -4,7 +4,6 @@ import collections
 import sys
 import threading
 import time
-import queue
 import struct
 
 from PyQt5.QtCore import QObject, QTimer, pyqtSignal
@@ -26,6 +25,10 @@ from bleak import BleakClient, BleakScanner
 
 NUS_SERVICE_UUID = "6e400001-b5a3-f393-e0a9-e50e24dcca9e"
 NUS_TX_UUID = "6e400003-b5a3-f393-e0a9-e50e24dcca9e"
+NUS_RX_UUID = "6e400002-b5a3-f393-e0a9-e50e24dcca9e"
+BATTERY_SERVICE_UUID = "0000180f-0000-1000-8000-00805f9b34fb"
+BATTERY_LEVEL_UUID = "00002a19-0000-1000-8000-00805f9b34fb"
+BATTERY_READ_INTERVAL_SECONDS = 2.0
 
 
 def parse_sensor_message(message):
@@ -50,80 +53,65 @@ def parse_sensor_message(message):
     return sensor, values
 
 
-def parse_binary_batch(payload):
-    if len(payload) < 8:
+def parse_binary_sample(payload):
+    if len(payload) < 7:
         return None
     if payload[0] != 0xA5 or payload[1] != 0x5A:
         return None
 
     sensor_mask = payload[2]
-    count = payload[3]
-    sequence = struct.unpack_from("<H", payload, 4)[0]
-    timestamp = struct.unpack_from("<I", payload, 6)[0]
+    if sensor_mask & 0xFC:
+        return None
 
-    offset = 10
-    samples = []
-    for _ in range(count):
-        sample = {}
+    timestamp = struct.unpack_from("<I", payload, 3)[0]
 
-        if sensor_mask & (1 << 0):
-            if offset + 6 > len(payload):
-                return None
-            ox, oy, oz = struct.unpack_from("<hhh", payload, offset)
-            offset += 6
-            if ox != 0x7FFF:
-                sample["ox"] = ox / 10.0
-            if oy != 0x7FFF:
-                sample["oy"] = oy / 10.0
-            if oz != 0x7FFF:
-                sample["oz"] = oz / 10.0
+    offset = 7
+    sample = {}
 
-        if sensor_mask & (1 << 1):
-            if offset + 6 > len(payload):
-                return None
-            ax, ay, az = struct.unpack_from("<hhh", payload, offset)
-            offset += 6
-            if ax != 0x7FFF:
-                sample["ax"] = ax / 1000.0
-            if ay != 0x7FFF:
-                sample["ay"] = ay / 1000.0
-            if az != 0x7FFF:
-                sample["az"] = az / 1000.0
+    if sensor_mask & (1 << 0):
+        if offset + 6 > len(payload):
+            return None
+        ox, oy, oz = struct.unpack_from("<hhh", payload, offset)
+        offset += 6
+        if ox != 0x7FFF:
+            sample["ox"] = ox / 10.0
+        if oy != 0x7FFF:
+            sample["oy"] = oy / 10.0
+        if oz != 0x7FFF:
+            sample["oz"] = oz / 10.0
 
-        if sensor_mask & (1 << 2):
-            if offset + 1 > len(payload):
-                return None
-            soc = payload[offset]
-            offset += 1
-            if soc != 0xFF:
-                sample["soc"] = float(soc)
+    if sensor_mask & (1 << 1):
+        if offset + 6 > len(payload):
+            return None
+        ax, ay, az = struct.unpack_from("<hhh", payload, offset)
+        offset += 6
+        if ax != 0x7FFF:
+            sample["ax"] = ax / 1000.0
+        if ay != 0x7FFF:
+            sample["ay"] = ay / 1000.0
+        if az != 0x7FFF:
+            sample["az"] = az / 1000.0
 
-        samples.append(sample)
+    if offset != len(payload):
+        return None
 
-    return sensor_mask, count, sequence, timestamp, samples
+    return sensor_mask, timestamp, sample
 
 
 class BluetoothWorker(QObject):
     status_changed = pyqtSignal(str)
     data_received = pyqtSignal(bytes)
+    battery_level_received = pyqtSignal(int)
     disconnected = pyqtSignal()
 
-    def __init__(self, address, sensor_mask=7, batch_size=16):
+    def __init__(self, address, sensor_mask=3):
         super().__init__()
+        if sensor_mask not in (1, 2, 3):
+            raise ValueError("sensor_mask must enable at least one motion sensor")
         self.address = address
+        self.sensor_mask = sensor_mask
         self._thread = None
         self._stop_event = threading.Event()
-        self.control_queue = queue.Queue()
-        self.set_config(sensor_mask, batch_size)
-
-    def set_config(self, sensor_mask, batch_size):
-        payload = bytes((
-            0xA6,
-            0x6A,
-            sensor_mask & 0xFF,
-            max(1, min(16, batch_size)),
-        ))
-        self.control_queue.put(payload)
 
     def start(self):
         self._thread = threading.Thread(target=self._run, daemon=True)
@@ -137,49 +125,66 @@ class BluetoothWorker(QObject):
 
     async def _connect(self):
         try:
+            self.status_changed.emit("Finding watch...")
+            device = await BleakScanner.find_device_by_address(
+                self.address,
+                timeout=10.0,
+            )
+            if device is None:
+                raise RuntimeError(
+                    "Watch not found; scan again and reconnect"
+                )
+
             self.status_changed.emit("Connecting...")
-            async with BleakClient(self.address) as client:
+            client_options = {}
+            if sys.platform == "win32":
+                client_options["winrt"] = {
+                    "use_cached_services": False
+                }
+
+            async with BleakClient(
+                device,
+                **client_options,
+            ) as client:
                 if not client.is_connected:
                     self.status_changed.emit("Connection failed")
                     return
 
-                characteristic = NUS_TX_UUID
-                rx_characteristic = "6e400002-b5a3-f393-e0a9-e50e24dcca9e"
                 service = client.services.get_service(
                     NUS_SERVICE_UUID
                 )
-                if service is not None:
-                    tx_char = next(
-                        (
-                            char
-                            for char in service.characteristics
-                            if "notify" in char.properties
-                        ),
-                        None,
+                if service is None:
+                    raise RuntimeError(
+                        "Nordic UART service not found"
                     )
-                    if tx_char is not None:
-                        characteristic = tx_char.uuid
-                    rx_char = next(
-                        (
-                            char
-                            for char in service.characteristics
-                            if "write" in char.properties
-                            or "write-without-response" in char.properties
-                        ),
-                        None,
-                    )
-                    if rx_char is not None:
-                        rx_characteristic = rx_char.uuid
 
-                try:
-                    config_payload = self.control_queue.get_nowait()
-                    await client.write_gatt_char(
-                        rx_characteristic,
-                        config_payload,
-                        response=False,
+                tx_char = next(
+                    (
+                        char
+                        for char in service.characteristics
+                        if char.uuid.lower() == NUS_TX_UUID
+                    ),
+                    None,
+                )
+                rx_char = next(
+                    (
+                        char
+                        for char in service.characteristics
+                        if char.uuid.lower() == NUS_RX_UUID
+                    ),
+                    None,
+                )
+                if tx_char is None or "notify" not in tx_char.properties:
+                    raise RuntimeError(
+                        "Nordic UART TX notify characteristic unavailable"
                     )
-                except queue.Empty:
-                    pass
+                if rx_char is None or not (
+                    "write" in rx_char.properties
+                    or "write-without-response" in rx_char.properties
+                ):
+                    raise RuntimeError(
+                        "Nordic UART RX write characteristic unavailable"
+                    )
 
                 rx_buffer = bytearray()
 
@@ -199,16 +204,17 @@ class BluetoothWorker(QObject):
                         if start > 0:
                             del rx_buffer[:start]
 
-                        if len(rx_buffer) < 4:
+                        if len(rx_buffer) < 3:
                             return
 
                         sensor_mask = rx_buffer[2]
-                        count = rx_buffer[3]
-                        frame_length = 10
-                        frame_length += count * (
+                        if sensor_mask & 0xFC:
+                            del rx_buffer[0]
+                            continue
+
+                        frame_length = 7 + (
                             (6 if sensor_mask & (1 << 0) else 0)
                             + (6 if sensor_mask & (1 << 1) else 0)
-                            + (1 if sensor_mask & (1 << 2) else 0)
                         )
 
                         if len(rx_buffer) < frame_length:
@@ -219,21 +225,57 @@ class BluetoothWorker(QObject):
                         self.data_received.emit(frame)
 
                 await client.start_notify(
-                    characteristic,
+                    tx_char,
                     notification_handler,
+                )
+                await client.write_gatt_char(
+                    rx_char,
+                    str(self.sensor_mask).encode("ascii"),
+                    response=False,
                 )
                 self.status_changed.emit("Connected")
 
-                while not self._stop_event.is_set():
+                battery_service = client.services.get_service(
+                    BATTERY_SERVICE_UUID
+                )
+                battery_characteristic = None
+                if battery_service is not None:
+                    battery_characteristic = next(
+                        (
+                            char.uuid
+                            for char in battery_service.characteristics
+                            if char.uuid.lower() == BATTERY_LEVEL_UUID
+                        ),
+                        None,
+                    )
+
+                async def read_battery_level():
                     try:
-                        config_payload = self.control_queue.get_nowait()
-                        await client.write_gatt_char(
-                            rx_characteristic,
-                            config_payload,
-                            response=False,
+                        value = await client.read_gatt_char(
+                            battery_characteristic
                         )
-                    except queue.Empty:
-                        pass
+                    except Exception as exc:
+                        self.status_changed.emit(
+                            f"Battery level read failed: {exc}"
+                        )
+                        return
+
+                    if value and value[0] <= 100:
+                        self.battery_level_received.emit(value[0])
+
+                if battery_characteristic is not None:
+                    await asyncio.sleep(1)
+                    await read_battery_level()
+                last_battery_read = time.monotonic()
+                while not self._stop_event.is_set():
+                    now = time.monotonic()
+                    if (
+                        battery_characteristic is not None
+                        and now - last_battery_read
+                        >= BATTERY_READ_INTERVAL_SECONDS
+                    ):
+                        last_battery_read = now
+                        await read_battery_level()
                     await asyncio.sleep(0.1)
         except Exception as exc:
             self.status_changed.emit(f"Connection error: {exc}")
@@ -282,9 +324,9 @@ class MainWindow(QMainWindow):
         self.history_size = 300
         self.enable_bno055 = True
         self.enable_bmi270 = True
-        self.enable_bq27441 = False
-        self.batch_size = 16
         self.sample_timestamps = collections.deque(maxlen=100)
+        self.last_device_timestamp_ms = None
+        self.unwrapped_device_timestamp_ms = 0
         self.frequency_timer = QTimer(self)
         self.frequency_timer.timeout.connect(
             self.update_sampling_frequency
@@ -313,6 +355,7 @@ class MainWindow(QMainWindow):
         self.scan_button = QPushButton("Scan")
         self.connect_button = QPushButton("Connect")
         self.status_label = QLabel("Disconnected")
+        self.battery_status_label = QLabel("Battery: --%")
         self.sample_count_spin = QSpinBox()
         self.sample_count_spin.setRange(10, 10000)
         self.sample_count_spin.setValue(self.history_size)
@@ -322,14 +365,8 @@ class MainWindow(QMainWindow):
         )
         self.bno_checkbox = QCheckBox("BNO055")
         self.bmi_checkbox = QCheckBox("BMI270")
-        self.battery_checkbox = QCheckBox("Battery")
         self.bno_checkbox.setChecked(self.enable_bno055)
         self.bmi_checkbox.setChecked(self.enable_bmi270)
-        self.battery_checkbox.setChecked(self.enable_bq27441)
-        self.batch_size_spin = QSpinBox()
-        self.batch_size_spin.setRange(1, 16)
-        self.batch_size_spin.setValue(self.batch_size)
-        self.batch_size_spin.setSuffix(" samples/batch")
 
         control_font = QFont()
         control_font.setPointSize(12)
@@ -338,12 +375,11 @@ class MainWindow(QMainWindow):
             self.scan_button,
             self.connect_button,
             self.status_label,
+            self.battery_status_label,
             self.sample_count_spin,
             self.frequency_label,
             self.bno_checkbox,
             self.bmi_checkbox,
-            self.battery_checkbox,
-            self.batch_size_spin,
         ):
             control.setFont(control_font)
 
@@ -358,14 +394,12 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.scan_button, 0, 2)
         layout.addWidget(self.connect_button, 1, 2)
         layout.addWidget(self.status_label, 0, 3)
+        layout.addWidget(self.battery_status_label, 1, 3)
         layout.addWidget(QLabel("Visible samples"), 0, 4)
         layout.addWidget(self.sample_count_spin, 0, 5)
         layout.addWidget(self.frequency_label, 0, 6)
-        layout.addWidget(self.bno_checkbox, 0, 7)
-        layout.addWidget(self.bmi_checkbox, 1, 7)
-        layout.addWidget(self.battery_checkbox, 0, 8)
-        layout.addWidget(QLabel("Batch"), 1, 0)
-        layout.addWidget(self.batch_size_spin, 1, 1)
+        layout.addWidget(self.bno_checkbox, 1, 0)
+        layout.addWidget(self.bmi_checkbox, 1, 1)
 
         pg.setConfigOptions(antialias=True)
         pg.setConfigOption("background", "w")
@@ -438,33 +472,11 @@ class MainWindow(QMainWindow):
         self.bmi_checkbox.toggled.connect(
             self.update_active_sensors
         )
-        self.battery_checkbox.toggled.connect(
-            self.update_active_sensors
-        )
-        self.batch_size_spin.valueChanged.connect(
-            self.update_active_sensors
-        )
         self.scan_devices()
 
     def update_active_sensors(self):
         self.enable_bno055 = self.bno_checkbox.isChecked()
         self.enable_bmi270 = self.bmi_checkbox.isChecked()
-        self.enable_bq27441 = self.battery_checkbox.isChecked()
-        self.batch_size = self.batch_size_spin.value()
-
-        sensor_mask = 0
-        if self.enable_bno055:
-            sensor_mask |= 1 << 0
-        if self.enable_bmi270:
-            sensor_mask |= 1 << 1
-        if self.enable_bq27441:
-            sensor_mask |= 1 << 2
-
-        if self.bluetooth_worker is not None:
-            self.bluetooth_worker.set_config(
-                sensor_mask,
-                self.batch_size,
-            )
 
     def set_history_size(self, sample_count):
         self.history_size = sample_count
@@ -529,6 +541,8 @@ class MainWindow(QMainWindow):
             self.bluetooth_worker = None
             self.connect_button.setText("Connect")
             self.status_label.setText("Disconnected")
+            self.bno_checkbox.setEnabled(True)
+            self.bmi_checkbox.setEnabled(True)
             return
 
         address = self.device_combo.currentData()
@@ -541,16 +555,25 @@ class MainWindow(QMainWindow):
             sensor_mask |= 1 << 0
         if self.enable_bmi270:
             sensor_mask |= 1 << 1
-        if self.enable_bq27441:
-            sensor_mask |= 1 << 2
+        if sensor_mask == 0:
+            self.status_label.setText(
+                "Select at least one motion sensor"
+            )
+            return
 
         self.bluetooth_worker = BluetoothWorker(
             address,
             sensor_mask,
-            self.batch_size,
         )
+        self.last_device_timestamp_ms = None
+        self.unwrapped_device_timestamp_ms = 0
+        self.bno_checkbox.setEnabled(False)
+        self.bmi_checkbox.setEnabled(False)
         self.bluetooth_worker.status_changed.connect(
             self.status_label.setText
+        )
+        self.bluetooth_worker.battery_level_received.connect(
+            self.receive_battery_level
         )
         self.bluetooth_worker.data_received.connect(
             self.process_message
@@ -565,28 +588,25 @@ class MainWindow(QMainWindow):
         if self.bluetooth_worker is not None:
             self.bluetooth_worker = None
             self.connect_button.setText("Connect")
+            self.bno_checkbox.setEnabled(True)
+            self.bmi_checkbox.setEnabled(True)
 
     def process_message(self, message):
         if isinstance(message, bytes):
-            parsed_batch = parse_binary_batch(message)
-            if parsed_batch is None:
+            parsed_sample = parse_binary_sample(message)
+            if parsed_sample is None:
                 return
 
-            sensor_mask, count, sequence, timestamp, samples = parsed_batch
-            now = time.monotonic()
-            for sample in samples:
-                if sensor_mask & (1 << 0):
-                    for key in ("ox", "oy", "oz"):
-                        if key in sample:
-                            self.bno_history[key].append(sample[key])
-                if sensor_mask & (1 << 1):
-                    for key in ("ax", "ay", "az"):
-                        if key in sample:
-                            self.bmi_history[key].append(sample[key])
-                if sensor_mask & (1 << 2):
-                    if "soc" in sample:
-                        self.battery_history.append(sample["soc"])
-                self.sample_timestamps.append(now)
+            sensor_mask, timestamp, sample = parsed_sample
+            if sensor_mask & (1 << 0):
+                for key in ("ox", "oy", "oz"):
+                    if key in sample:
+                        self.bno_history[key].append(sample[key])
+            if sensor_mask & (1 << 1):
+                for key in ("ax", "ay", "az"):
+                    if key in sample:
+                        self.bmi_history[key].append(sample[key])
+            self.record_sample_timestamp(timestamp)
             return
 
         parsed = parse_sensor_message(message)
@@ -595,24 +615,46 @@ class MainWindow(QMainWindow):
 
         sensor, values = parsed
         if sensor == "BNO" and "status" not in values:
-            self.sample_timestamps.append(time.monotonic())
+            self.record_sample_timestamp()
             for key, value in values.items():
                 if isinstance(value, float):
                     self.bno_history[key].append(value)
 
         if sensor == "BMI" and "status" not in values:
             if not self.bno_history:
-                self.sample_timestamps.append(time.monotonic())
+                self.record_sample_timestamp()
             for key, value in values.items():
                 if isinstance(value, float):
                     self.bmi_history[key].append(value)
 
         if sensor == "BATTERY" and "status" not in values:
             if not self.bno_history and not self.bmi_history:
-                self.sample_timestamps.append(time.monotonic())
+                self.record_sample_timestamp()
             soc = values.get("soc")
             if isinstance(soc, float):
                 self.battery_history.append(soc)
+
+    def record_sample_timestamp(self, device_timestamp_ms=None):
+        received_at = time.monotonic()
+        if device_timestamp_ms is None:
+            sample_time = received_at
+        else:
+            if self.last_device_timestamp_ms is None:
+                self.unwrapped_device_timestamp_ms = device_timestamp_ms
+            else:
+                self.unwrapped_device_timestamp_ms += (
+                    device_timestamp_ms - self.last_device_timestamp_ms
+                ) & 0xFFFFFFFF
+            self.last_device_timestamp_ms = device_timestamp_ms
+            sample_time = self.unwrapped_device_timestamp_ms / 1000.0
+
+        self.sample_timestamps.append((received_at, sample_time))
+
+    def receive_battery_level(self, level):
+        self.battery_history.append(float(level))
+        self.battery_status_label.setText(
+            f"Battery: {level}%"
+        )
 
     def update_all_plots(self):
         self.update_bno_plot()
@@ -623,7 +665,7 @@ class MainWindow(QMainWindow):
         now = time.monotonic()
         while (
             self.sample_timestamps
-            and now - self.sample_timestamps[0] > 2.0
+            and now - self.sample_timestamps[0][0] > 2.0
         ):
             self.sample_timestamps.popleft()
 
@@ -634,8 +676,8 @@ class MainWindow(QMainWindow):
             return
 
         elapsed = (
-            self.sample_timestamps[-1]
-            - self.sample_timestamps[0]
+            self.sample_timestamps[-1][1]
+            - self.sample_timestamps[0][1]
         )
         if elapsed <= 0:
             frequency = 0
