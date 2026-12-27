@@ -24,7 +24,7 @@ bmi270_sensor bmi(
 const String device_version = "v1.0";
 const String device_name = "MotionWatch";
 #ifndef DEVICE_NUMBER
-#define DEVICE_NUMBER "1"
+#define DEVICE_NUMBER "3"
 #endif
 const String device_number = DEVICE_NUMBER;
 
@@ -40,7 +40,9 @@ static const uint8_t k_binary_packet_magic_a = 0xA5;
 static const uint8_t k_binary_packet_magic_b = 0x5A;
 static const uint8_t k_control_packet_magic_a = 0xA6;
 static const uint8_t k_control_packet_magic_b = 0x6A;
-static const uint32_t k_sample_interval_ms = 20;
+// Keep a shared cadence all three boards sustain with the BNO055 and BMI270
+// reads enabled together. The measured 8 ms target is 125 samples per second.
+static const uint32_t k_sample_interval_ms = 8;
 static const uint32_t k_bno_init_timeout_ms = 3500;
 
 static volatile bool bno055_initialized = false;
@@ -52,6 +54,7 @@ static bool bno055_init_timed_out = false;
 static bool bno055_init_requested = false;
 static bool fuel_gauge_init_attempted = false;
 static bool sensor_selection_received = false;
+static bool usb_serial_control_active = false;
 static uint32_t bno055_init_started_at = 0;
 static TaskHandle_t bno055_init_task_handle = nullptr;
 static const uint32_t k_fuel_gauge_timeout_ms = 3500;
@@ -315,7 +318,7 @@ void service_sensor_initialization(uint32_t time)
     }
   }
 
-  if (sensor_selection_received && !bno055_init_pending &&
+  if (sensor_selection_received && !usb_serial_control_active && !bno055_init_pending &&
       !fuel_gauge_init_attempted && !fuel_gauge_operation_pending)
   {
     fuel_gauge_init_attempted = true;
@@ -367,13 +370,12 @@ void start_bno055_initialization()
   }
 }
 
-void process_ble_sensor_selection()
+template <typename Input, typename Reply>
+void process_sensor_selection(Input& input, Reply& reply)
 {
-  while (bleuart.available())
+  while (input.available())
   {
-    const int received = bleuart.read();
-    Serial.print("Received sensor mask byte: 0x");
-    Serial.println(static_cast<uint8_t>(received), HEX);
+    const int received = input.read();
 
     if (received == 'S' || received == 's')
     {
@@ -398,13 +400,13 @@ void process_ble_sensor_selection()
       }
 
       Serial.println("Measurement stopped; waiting for sensor selection");
-      bleuart.write("Measurement stopped; waiting for sensor selection\r\n");
+      reply.write("Measurement stopped; waiting for sensor selection\r\n");
       continue;
     }
 
     if (received < '1' || received > '3')
     {
-      bleuart.write("Send S to stop, or a sensor mask between 1 and 3\r\n");
+      reply.write("Send S to stop, or a sensor mask between 1 and 3\r\n");
       continue;
     }
 
@@ -459,8 +461,8 @@ void process_ble_sensor_selection()
     Serial.print(" BMI270=");
     Serial.println(enable_bmi ? "on" : "off");
 
-    bleuart.write(enable_bno ? "BNO055 enabled\r\n" : "BNO055 disabled\r\n");
-    bleuart.write(enable_bmi ? "BMI270 enabled\r\n" : "BMI270 disabled\r\n");
+    reply.write(enable_bno ? "BNO055 enabled\r\n" : "BNO055 disabled\r\n");
+    reply.write(enable_bmi ? "BMI270 enabled\r\n" : "BMI270 disabled\r\n");
   }
 }
 
@@ -529,7 +531,7 @@ void setup() {
   Serial.begin(115200);
   Wire.setPins(4, 5);
   Wire.begin();
-  Wire.setClock(100000);
+  Wire.setClock(400000);
   setup_ble();
 
   pinMode(1, OUTPUT);
@@ -554,7 +556,12 @@ void loop() {
   }
 
   const uint32_t time = millis();
-  process_ble_sensor_selection();
+  if (Serial.available())
+  {
+    usb_serial_control_active = true;
+  }
+  process_sensor_selection(bleuart, bleuart);
+  process_sensor_selection(Serial, Serial);
   static uint32_t last_ble_stats_time = 0;
   static uint32_t last_ble_frames_attempted = 0;
   static uint32_t last_ble_frames_sent = 0;
@@ -611,6 +618,7 @@ void loop() {
   static int16_t bmi_batch_y;
   static int16_t bmi_batch_z;
   static uint8_t packet[8 + 12];
+  static uint8_t usb_packet[19];
 
   if (time - last_sample_time >= k_sample_interval_ms)
   {
@@ -678,6 +686,18 @@ void loop() {
       append_i16(packet, offset, bmi_batch_z);
     }
 
+    usb_packet[0] = k_binary_packet_magic_a;
+    usb_packet[1] = k_binary_packet_magic_b;
+    usb_packet[2] = sensor_mask;
+    uint16_t usb_offset = 3;
+    append_u32(usb_packet, usb_offset, time);
+    append_i16(usb_packet, usb_offset, bno_batch_x);
+    append_i16(usb_packet, usb_offset, bno_batch_y);
+    append_i16(usb_packet, usb_offset, bno_batch_z);
+    append_i16(usb_packet, usb_offset, bmi_batch_x);
+    append_i16(usb_packet, usb_offset, bmi_batch_y);
+    append_i16(usb_packet, usb_offset, bmi_batch_z);
+
     if (Bluefruit.connected() && bleuart.notifyEnabled())
     {
       ++ble_frames_attempted;
@@ -694,6 +714,13 @@ void loop() {
     else
     {
       ++ble_frames_without_link;
+    }
+
+    // USB CDC uses the same framed binary protocol as BLE. The host can
+    // resynchronize on A5 5A after reconnects or a partial frame.
+    if (Serial && Serial.availableForWrite() >= usb_offset)
+    {
+      Serial.write(usb_packet, usb_offset);
     }
   }
 }

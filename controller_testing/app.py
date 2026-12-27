@@ -22,7 +22,7 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from controller_process import ControllerProcess  # noqa: E402
 
-DEVICE_ADDRESS = ["DD:27:95:D8:8E:F4", "00:00:00:00:00:00", "FF:3C:21:E3:BB:7E"]
+DEVICE_ADDRESS = ["DD:27:95:D8:8E:F4", "FD:BE:CC:DB:7B:22", "FF:3C:21:E3:BB:7E"]
 
 
 def sensor_mask_from_checks(enable_bno: bool, enable_bmi: bool) -> int:
